@@ -2,107 +2,79 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-CONFIG=build-system/ghostgram-configuration.json
-CODESIGN=build-system/ghostgram-codesigning
-IPA=build-output/ipa/Ghostgram.ipa
+OUTPUT_DIR=build-output/ipa
+BUILD_NUMBER="${CM_BUILD_NUMBER:-${CM_BUILD_ID:-1}}"
+mkdir -p "$OUTPUT_DIR"
 
-if [ -e "$CONFIG" ] || [ -e "$CODESIGN" ]; then
-    echo "Refusing to overwrite existing Ghostgram configuration or signing files." >&2
-    exit 1
-fi
+# Use the same configuration, fake profiles, certificate import and Make.py path as the
+# repository's existing GitHub Actions release build. This avoids custom profile rewriting.
+python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+python3 -u build-system/Make/Make.py --overrideXcodeVersion \
+    --cacheDir "$HOME/telegram-bazel-cache" \
+    build \
+    --configurationPath build-system/appstore-configuration.json \
+    --codesigningInformationPath build-system/fake-codesigning \
+    --configuration=release_arm64 \
+    --buildNumber="$BUILD_NUMBER" \
+    --outputBuildArtifactsPath "$OUTPUT_DIR"
 
-# Use the public API credentials and team identifier already used by the repository CI.
 python3 - <<'PY'
-import json
-
-with open('build-system/ghostgram-configuration.example.json') as f:
-    config = json.load(f)
-with open('build-system/appstore-configuration.json') as f:
-    public = json.load(f)
-
-config.update({
-    'bundle_id': 'org.ghostgram.app',
-    'api_id': public['api_id'],
-    'api_hash': public['api_hash'],
-    'team_id': public['team_id'],
-})
-with open('build-system/ghostgram-configuration.json', 'w') as f:
-    json.dump(config, f, indent=2)
-PY
-
-mkdir -p "$CODESIGN"
-cp -R build-system/fake-codesigning/certs "$CODESIGN/certs"
-cp -R build-system/fake-codesigning/profiles "$CODESIGN/profiles"
-python3 build-system/Make/ImportCertificates.py --path "$CODESIGN/certs"
-
-# Reissue the repository's test profiles for Ghostgram's bundle ID using its test certificate.
-python3 - <<'PY'
-import json
+import os
 import pathlib
 import plistlib
-import re
+import shutil
 import subprocess
 import tempfile
 
-with open('build-system/ghostgram-configuration.json') as f:
-    config = json.load(f)
-bundle_id = config['bundle_id']
-team_id = config['team_id']
-profiles = pathlib.Path('build-system/ghostgram-codesigning/profiles')
-old_bundle_id = 'ph.telegra.Telegraph'
+ipa = pathlib.Path('build-output/ipa/Telegram.ipa')
+if not ipa.is_file():
+    raise SystemExit(f'Build completed but IPA is missing: {ipa}')
 
-identities = subprocess.check_output(
-    ['security', 'find-identity', '-v', '-p', 'codesigning', 'temp.keychain'], text=True
-)
-matches = re.findall(r'\d+\) [0-9A-F]+ "([^"]+)"', identities)
-if not matches:
-    raise SystemExit('No test signing identity found in temp.keychain')
-identity = matches[0]
+old = 'ph.telegra.Telegraph'
+new = 'org.ghostgram.app'
+temporary = pathlib.Path(tempfile.mkdtemp(prefix='ghostgram-unsigned-'))
+try:
+    subprocess.run(['ditto', '-x', '-k', str(ipa.resolve()), str(temporary)], check=True)
+    payload = temporary / 'Payload'
+    if not payload.is_dir():
+        raise SystemExit('Built IPA has no Payload directory')
 
-def rewrite(value):
-    if isinstance(value, dict):
-        return {key: rewrite(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [rewrite(item) for item in value]
-    if isinstance(value, str):
-        return value.replace(old_bundle_id, bundle_id)
-    return value
+    for plist_path in payload.rglob('*.plist'):
+        try:
+            with plist_path.open('rb') as source:
+                data = plistlib.load(source)
+        except (plistlib.InvalidFileException, OSError):
+            continue
 
-for profile in profiles.glob('*.mobileprovision'):
-    decoded = subprocess.check_output(['security', 'cms', '-D', '-i', str(profile)])
-    data = rewrite(plistlib.loads(decoded))
-    if team_id not in data.get('TeamIdentifier', []):
-        raise SystemExit(f'{profile} does not belong to configured team {team_id}')
-    if 'DER-Encoded-Profile' in data:
-        del data['DER-Encoded-Profile']
-    with tempfile.NamedTemporaryFile(suffix='.plist') as unsigned:
-        unsigned.write(plistlib.dumps(data, fmt=plistlib.FMT_XML))
-        unsigned.flush()
-        subprocess.run([
-            'security', 'cms', '-S', '-k', 'temp.keychain', '-N', identity,
-            '-i', unsigned.name, '-o', str(profile)
-        ], check=True)
+        def replace(value):
+            if isinstance(value, dict):
+                return {key: replace(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [replace(item) for item in value]
+            if isinstance(value, str):
+                return value.replace(old, new)
+            return value
 
+        with plist_path.open('wb') as destination:
+            plistlib.dump(replace(data), destination, fmt=plistlib.FMT_XML, sort_keys=False)
+
+    # The IPA is deliberately unsigned. Remove profile payloads and all bundle signature data.
+    for profile in payload.rglob('embedded.mobileprovision'):
+        profile.unlink()
+    for signature in list(payload.rglob('_CodeSignature')):
+        if signature.is_dir():
+            shutil.rmtree(signature)
+    for bundle in payload.rglob('*'):
+        if bundle.is_dir() and bundle.suffix in {'.app', '.appex', '.framework', '.xpc'}:
+            subprocess.run(['codesign', '--remove-signature', str(bundle)], check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    result = temporary / 'Ghostgram.ipa'
+    subprocess.run(['ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', str(payload), str(result)], check=True)
+    destination = pathlib.Path('build-output/ipa/Ghostgram.ipa')
+    os.replace(result, destination)
+    ipa.unlink()
+    print(f'Created unsigned IPA with bundle ID {new}: {destination}')
+finally:
+    shutil.rmtree(temporary, ignore_errors=True)
 PY
-
-build_number="${CM_BUILD_NUMBER:-$(date +%s)}"
-build-system/GGBuildRelease.sh "$build_number"
-
-# Keep the device IPA layout and bundle IDs, but remove the temporary test signatures and profiles.
-unsigned_dir="$(mktemp -d)"
-trap 'rm -rf "$unsigned_dir"' EXIT
-ditto -x -k "$IPA" "$unsigned_dir"
-find "$unsigned_dir/Payload" -type d \( -name '*.app' -o -name '*.appex' -o -name '*.framework' -o -name '*.xpc' \) -print0 |
-    while IFS= read -r -d '' bundle; do
-        codesign --remove-signature "$bundle" 2>/dev/null || true
-    done
-find "$unsigned_dir/Payload" -type f -name '*.dylib' -print0 |
-    while IFS= read -r -d '' file; do
-        codesign --remove-signature "$file" 2>/dev/null || true
-    done
-find "$unsigned_dir/Payload" -type d -name _CodeSignature -prune -exec rm -rf {} +
-find "$unsigned_dir/Payload" -type f -name embedded.mobileprovision -delete
-ditto -c -k --sequesterRsrc --keepParent "$unsigned_dir/Payload" "$unsigned_dir/Ghostgram-unsigned.ipa"
-mv -f "$unsigned_dir/Ghostgram-unsigned.ipa" "$IPA"
-
-echo "Unsigned Ghostgram IPA: $IPA (bundle ID: org.ghostgram.app)"
