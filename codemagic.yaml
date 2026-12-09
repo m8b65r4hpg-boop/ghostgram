@@ -12,36 +12,14 @@ workflows:
           source: true
     environment:
       xcode: 27.1
-      groups:
-        - ghostgram-signing
     cache:
       cache_paths:
         - $HOME/telegram-bazel-cache
     scripts:
-      - name: Check required secrets
+      - name: Build unsigned Ghostgram IPA
         script: |
           set -euo pipefail
-          : "${GG_CONFIG_BASE64:?Set GG_CONFIG_BASE64 in the ghostgram-signing group}"
-          : "${GG_CODESIGNING_ARCHIVE_BASE64:?Set GG_CODESIGNING_ARCHIVE_BASE64 in the ghostgram-signing group}"
-      - name: Restore build configuration and signing files
-        script: |
-          set -euo pipefail
-          umask 077
-          printf '%s' "$GG_CONFIG_BASE64" | base64 -D > build-system/ghostgram-configuration.json
-          archive="$(mktemp -t ghostgram-codesigning.XXXXXX.zip)"
-          trap 'rm -f "$archive"' EXIT
-          printf '%s' "$GG_CODESIGNING_ARCHIVE_BASE64" | base64 -D > "$archive"
-          mkdir -p build-system/ghostgram-codesigning
-          ditto -x -k "$archive" build-system/ghostgram-codesigning
-          test -d build-system/ghostgram-codesigning/certs
-          test -d build-system/ghostgram-codesigning/profiles
-          python3 -m json.tool build-system/ghostgram-configuration.json > /dev/null
-      - name: Build signed IPA
-        script: |
-          set -euo pipefail
-          build_number="${CM_BUILD_ID:?Codemagic did not provide CM_BUILD_ID}"
-          python3 build-system/Make/ImportCertificates.py --path build-system/ghostgram-codesigning/certs
-          build-system/GGBuildRelease.sh "$build_number"
+          bash build-system/GGPrepareUnsignedIPA.sh
     artifacts:
       - build-output/ipa/Ghostgram.ipa
       - build-output/ipa/Telegram.DSYMs.zip
