@@ -3,7 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 OUTPUT_DIR=build-output/ipa
-BUILD_NUMBER="${CM_BUILD_NUMBER:-${CM_BUILD_ID:-1}}"
+BUILD_NUMBER_OFFSET="$(cat build_number_offset)"
+BUILD_NUMBER="$(( $(git rev-list --count HEAD) + BUILD_NUMBER_OFFSET ))"
 mkdir -p "$OUTPUT_DIR"
 
 # Use the same configuration, fake profiles, certificate import and Make.py path as the
