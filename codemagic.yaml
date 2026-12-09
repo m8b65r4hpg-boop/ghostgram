@@ -19,6 +19,7 @@ workflows:
       - name: Build unsigned Ghostgram IPA
         script: |
           set -euo pipefail
+          xcodebuild -downloadComponent MetalToolchain
           bash build-system/GGPrepareUnsignedIPA.sh
     artifacts:
       - build-output/ipa/Ghostgram.ipa
